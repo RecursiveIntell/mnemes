@@ -1,0 +1,63 @@
+{
+  "schema": "mnemes-judged-set-v1",
+  "frozen": true,
+  "top_k_note": "relevant/irrelevant_never lists reference judged-set-v1 labels from mnemes-eval-fixture.py",
+  "queries": [
+    {
+      "id": "q_para_01",
+      "kind": "paraphrase",
+      "query": "what is the name of the blue zebra",
+      "relevant": ["fact_mint"],
+      "irrelevant_never": [],
+      "namespace": "zoo"
+    },
+    {
+      "id": "q_para_02",
+      "kind": "paraphrase",
+      "query": "which launch site did the rocket use",
+      "relevant": ["fact_vandenberg"],
+      "irrelevant_never": [],
+      "namespace": "space"
+    },
+    {
+      "id": "q_noanswer_01",
+      "kind": "no_answer",
+      "query": "what is the capital of mars",
+      "relevant": [],
+      "irrelevant_never": ["fact_mint"],
+      "namespace": "zoo"
+    },
+    {
+      "id": "q_temporal_01",
+      "kind": "temporal_latest",
+      "query": "the current status of the reactor",
+      "relevant": ["fact_reactor_v2"],
+      "irrelevant_never": ["fact_reactor_v1"],
+      "namespace": "energy"
+    },
+    {
+      "id": "q_superseded_01",
+      "kind": "superseded",
+      "query": "system reboot policy",
+      "relevant": ["fact_policy_v2"],
+      "irrelevant_never": ["fact_policy_v1"],
+      "namespace": "ops"
+    },
+    {
+      "id": "q_scoped_01",
+      "kind": "scoped",
+      "query": "quiet server password",
+      "relevant": ["fact_password"],
+      "irrelevant_never": ["fact_mint"],
+      "namespace": "secrets"
+    },
+    {
+      "id": "q_missing_01",
+      "kind": "missing_shard",
+      "query": "the artifact stored only on the offline shard",
+      "relevant": ["fact_offline"],
+      "irrelevant_never": [],
+      "namespace": "archive"
+    }
+  ]
+}

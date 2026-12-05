@@ -315,6 +315,16 @@ struct McpDeviceRequest {
 
 #[cfg(feature = "server")]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpReplicationReportRequest {
+    store_id: String,
+    stream_epoch: u64,
+    #[serde(default)]
+    probes: Vec<i64>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
 struct McpActorRequest {
     actor_id: String,
 }
@@ -561,6 +571,31 @@ struct FactCreateAck {
 }
 
 #[cfg(feature = "server")]
+async fn record_fact_create_rejection(
+    state: &ServerState,
+    context: &ServerContext,
+    batch: &SignedFactCreateBatchV1,
+    reason: &str,
+) {
+    // Owner-local evidence only. The wire response stays generic, and a
+    // failure to audit must never change the response.
+    let detail = crate::status::rejection_audit_detail(
+        crate::status::rejection_class(reason),
+        batch.start_sequence,
+        batch.stream_epoch,
+        &batch.store_id,
+    );
+    let _ = state
+        .store
+        .log_fact_create_rejection(
+            &context.device.device_id,
+            context.actor.as_ref().map(|a| &a.actor_id),
+            &detail,
+        )
+        .await;
+}
+
+#[cfg(feature = "server")]
 async fn fact_create_handler(
     headers: HeaderMap,
     State(state): State<ServerState>,
@@ -601,6 +636,7 @@ async fn fact_create_handler(
         Err(MnemesError::FactCreateRejected(reason))
             if reason.contains("conflict") || reason.contains("collision") =>
         {
+            record_fact_create_rejection(&state, &context, &batch, &reason).await;
             return (
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
@@ -609,7 +645,8 @@ async fn fact_create_handler(
             )
                 .into_response();
         }
-        Err(MnemesError::FactCreateRejected(_)) => {
+        Err(MnemesError::FactCreateRejected(reason)) => {
+            record_fact_create_rejection(&state, &context, &batch, &reason).await;
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
@@ -2026,6 +2063,21 @@ fn tools_for_actor(actor: Option<&Actor>) -> Vec<McpTool> {
             input_schema: json!({"type":"object","additionalProperties": false}),
         });
         tools.push(McpTool {
+            name: "sm_replication_receiver_report".to_string(),
+            description: "Read-only applied-frontier report for the caller's own fact-create stream (operator only)"
+                .to_string(),
+            input_schema: json!({
+                "type":"object",
+                "properties": {
+                    "store_id": {"type":"string"},
+                    "stream_epoch": {"type":"integer","minimum":1},
+                    "probes": {"type":"array","items":{"type":"integer","minimum":1},"maxItems":8}
+                },
+                "required": ["store_id","stream_epoch"],
+                "additionalProperties": false
+            }),
+        });
+        tools.push(McpTool {
             name: "sm_shards".to_string(),
             description:
                 "Read all per-device shard routing-catalog counts and state (operator only)"
@@ -2064,6 +2116,7 @@ fn operator_tool(name: &str) -> bool {
             | "sm_submit_operation"
             | "sm_verify_integrity"
             | "sm_shards"
+            | "sm_replication_receiver_report"
     )
 }
 
@@ -2736,6 +2789,44 @@ async fn mcp_handler(
                         })
                         .map_err(|error| {
                             MnemesError::InvalidAsOf(format!("failed to serialize result: {error}"))
+                        })?
+                    }
+                    "sm_replication_receiver_report" => {
+                        let tool_request: McpReplicationReportRequest =
+                            serde_json::from_value(args.clone()).map_err(|_| {
+                                MnemesError::InvalidAsOf(
+                                    "invalid sm_replication_receiver_report args".to_string(),
+                                )
+                            })?;
+                        if tool_request.store_id.is_empty()
+                            || tool_request.stream_epoch == 0
+                            || tool_request.probes.len() > 8
+                        {
+                            return Err(MnemesError::InvalidAsOf(
+                                "invalid sm_replication_receiver_report args".to_string(),
+                            ));
+                        }
+                        // Self-scoped by construction: the stream's home device is
+                        // always the authenticated device. No cross-device reads.
+                        let scope = crate::status::StreamScope {
+                            home_device_id: context.device.device_id.to_string(),
+                            store_id: tool_request.store_id,
+                            stream_epoch: tool_request.stream_epoch,
+                        };
+                        let data_dir = state.store.base_dir().to_path_buf();
+                        let probes = tool_request.probes;
+                        let now = Utc::now().timestamp();
+                        let report = tokio::task::spawn_blocking(move || {
+                            crate::status::receiver_report(&data_dir, &scope, &probes, now)
+                        })
+                        .await
+                        .map_err(|_| {
+                            MnemesError::InvalidAsOf("replication report task failed".to_string())
+                        })?;
+                        serde_json::to_value(report).map_err(|error| {
+                            MnemesError::InvalidAsOf(format!(
+                                "failed to serialize replication report: {error}"
+                            ))
                         })?
                     }
                     "sm_shards" => {

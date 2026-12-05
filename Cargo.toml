@@ -65,3 +65,7 @@ path = "src/bin/mnemes-server.rs"
 [[bin]]
 name = "mnemes-admin"
 path = "src/bin/mnemes-admin.rs"
+
+[[bin]]
+name = "mnemes-status"
+path = "src/bin/mnemes-status.rs"

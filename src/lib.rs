@@ -13,6 +13,7 @@ pub mod run_pack;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod shards;
+pub mod status;
 pub mod store;
 pub mod sync;
 pub mod sync_handler;

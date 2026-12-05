@@ -2798,7 +2798,7 @@ impl MnemesStore {
         if let Some(existing) = existing {
             if existing.request_digest != request_digest {
                 return Err(MnemesError::FactCreateRejected(
-                    "batch id digest collision".into(),
+                    "digest_collision: batch id digest collision".into(),
                 ));
             }
             return Ok(existing);
@@ -2813,7 +2813,7 @@ impl MnemesStore {
             .map_err(|e| MnemesError::Replication(e.to_string()))?;
         let payload =
             semantic_memory::journal::validate_fact_create_replica_envelope(&envelopes[0])
-                .map_err(|e| MnemesError::FactCreateRejected(e.to_string()))?;
+                .map_err(|e| MnemesError::FactCreateRejected(format!("invalid_envelope: {e}")))?;
         self.check_fact_create_admission_locked(batch, &payload.namespace)
             .await?;
         let memory = self
@@ -2825,11 +2825,25 @@ impl MnemesStore {
         let accepted_head = match decision {
             semantic_memory::journal::ReplicaApplyOutcome::Applied { sequence, .. }
             | semantic_memory::journal::ReplicaApplyOutcome::Duplicate { sequence } => sequence,
-            semantic_memory::journal::ReplicaApplyOutcome::Fork { .. }
-            | semantic_memory::journal::ReplicaApplyOutcome::Gap { .. }
-            | semantic_memory::journal::ReplicaApplyOutcome::EpochConflict { .. }
-            | semantic_memory::journal::ReplicaApplyOutcome::StalePredecessor { .. } => {
-                return Err(MnemesError::FactCreateRejected("semantic conflict".into()));
+            semantic_memory::journal::ReplicaApplyOutcome::Fork { .. } => {
+                return Err(MnemesError::FactCreateRejected(
+                    "semantic_fork: semantic conflict".into(),
+                ));
+            }
+            semantic_memory::journal::ReplicaApplyOutcome::Gap { .. } => {
+                return Err(MnemesError::FactCreateRejected(
+                    "semantic_gap: semantic conflict".into(),
+                ));
+            }
+            semantic_memory::journal::ReplicaApplyOutcome::EpochConflict { .. } => {
+                return Err(MnemesError::FactCreateRejected(
+                    "semantic_epoch_conflict: semantic conflict".into(),
+                ));
+            }
+            semantic_memory::journal::ReplicaApplyOutcome::StalePredecessor { .. } => {
+                return Err(MnemesError::FactCreateRejected(
+                    "semantic_stale_predecessor: semantic conflict".into(),
+                ));
             }
         };
         self.refresh_shard_counts(&DeviceId::parse(&batch.home_device_id)?)
@@ -2869,22 +2883,35 @@ impl MnemesStore {
             rusqlite::params![device_id.as_str(), batch.store_id, namespace, batch.signer_principal_id, batch.signer_key_version as i64],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         ).optional()?;
+        // Acceptance is exactly the original conjunction; the ordered checks
+        // below only attach a sanitized class to the rejection reason. The
+        // class never reaches the wire (the handler maps every rejection to
+        // the same generic 403); it is for owner-local audit evidence.
+        let reject = |class: &str| {
+            Err(MnemesError::FactCreateRejected(format!(
+                "{class}: key admission, lifecycle, scope, epoch, or fencing token rejected"
+            )))
+        };
         match row {
-            Some((pk, activated, cutoff, revoked, epoch, fence))
-                if pk.as_slice() == batch.signer_public_key
-                    && revoked == 0
-                    && activated >= 0
-                    && cutoff >= activated
-                    && batch.observed_at >= activated as u64
-                    && batch.observed_at <= cutoff as u64
-                    && epoch == batch.stream_epoch as i64
-                    && fence == batch.fencing_token =>
-            {
-                Ok(())
+            None => reject("not_admitted"),
+            Some((pk, activated, cutoff, revoked, epoch, fence)) => {
+                if pk.as_slice() != batch.signer_public_key {
+                    reject("key_or_scope_mismatch")
+                } else if revoked != 0 {
+                    reject("revoked")
+                } else if activated < 0 || cutoff < activated {
+                    reject("other")
+                } else if batch.observed_at < activated as u64 || batch.observed_at > cutoff as u64
+                {
+                    reject("outside_validity_window")
+                } else if epoch != batch.stream_epoch as i64 {
+                    reject("epoch_mismatch")
+                } else if fence != batch.fencing_token {
+                    reject("fencing_mismatch")
+                } else {
+                    Ok(())
+                }
             }
-            _ => Err(MnemesError::FactCreateRejected(
-                "key admission, lifecycle, scope, epoch, or fencing token rejected".into(),
-            )),
         }
     }
 
@@ -4425,6 +4452,54 @@ impl MnemesStore {
             .ok()
             .flatten();
         Ok(result)
+    }
+
+    /// Record one typed fact-create rejection in the owner-local audit log.
+    ///
+    /// The detail is built by `status::rejection_audit_detail` and contains no
+    /// payload, key, credential or free text. An identical consecutive
+    /// rejection for the same device refreshes the existing row instead of
+    /// inserting another, so a timer retrying a blocked record every five
+    /// minutes cannot grow the audit table without bound.
+    pub async fn log_fact_create_rejection(
+        &self,
+        device: &DeviceId,
+        actor: Option<&ActorId>,
+        detail: &str,
+    ) -> Result<(), MnemesError> {
+        let conn = self.pool_conn.lock().await;
+        let now = Utc::now().to_rfc3339();
+        let latest: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT event_id, detail FROM audit_events \
+                 WHERE endpoint = ?1 AND device_id = ?2 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![crate::status::FACT_CREATE_AUDIT_ENDPOINT, device.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((event_id, Some(previous))) = latest {
+            if previous == detail {
+                conn.execute(
+                    "UPDATE audit_events SET created_at = ?1 WHERE event_id = ?2",
+                    params![now, event_id],
+                )?;
+                return Ok(());
+            }
+        }
+        conn.execute(
+            "INSERT INTO audit_events (event_id, device_id, actor_id, endpoint, method, outcome, detail, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'POST', 'denied', ?5, ?6)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                device.as_str(),
+                actor.map(ActorId::as_str),
+                crate::status::FACT_CREATE_AUDIT_ENDPOINT,
+                detail,
+                now,
+            ],
+        )?;
+        Ok(())
     }
 
     pub async fn log_audit_event(
