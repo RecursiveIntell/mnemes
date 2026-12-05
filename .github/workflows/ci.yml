@@ -1,8 +1,10 @@
 name: CI
 
 on:
-  # MSI CI: manual dispatch only. Previous triggers: push, pull_request
-  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +16,7 @@ env:
 
 jobs:
   test:
-    runs-on: msi
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout mnemes
         uses: actions/checkout@v4
