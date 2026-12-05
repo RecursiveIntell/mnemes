@@ -17,6 +17,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const WIRE: &str = "/v1/replication/fact-create/v1";
 const ACK_PROTOCOL: &str = "mnemes.fact-create.v1";
@@ -279,6 +280,8 @@ fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
     let mut gen_key = None;
     let mut observed_at: Option<u64> = None;
     let mut attempt_file: Option<PathBuf> = None;
+    let mut max_records: u32 = 1;
+    let mut max_seconds: u64 = 60;
 
     let mut i = 0;
     while i < args.len() {
@@ -338,6 +341,28 @@ fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
                 observed_at = need(i).parse().ok();
                 i += 2;
             }
+            "--max-records" => {
+                max_records = need(i)
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .unwrap_or_else(|| {
+                        eprintln!("--max-records must be 1..=64");
+                        std::process::exit(2);
+                    });
+                i += 2;
+            }
+            "--max-seconds" => {
+                max_seconds = need(i)
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=600).contains(n))
+                    .unwrap_or_else(|| {
+                        eprintln!("--max-seconds must be 1..=600");
+                        std::process::exit(2);
+                    });
+                i += 2;
+            }
             "--attempt-file" => {
                 attempt_file = Some(PathBuf::from(need(i)));
                 i += 2;
@@ -347,7 +372,7 @@ fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
                 i += 2;
             }
             h => {
-                println!("usage: mnemes-sync-client [--gen-key <path>] | [--db .. --home-device-id .. --store-id .. --stream-epoch N --key .. --principal .. --key-version N --fencing-token .. --url .. [--credential-file ..] [--watermark ..] [--attempt-file ..] [--observed-at N]]");
+                println!("usage: mnemes-sync-client [--gen-key <path>] | [--db .. --home-device-id .. --store-id .. --stream-epoch N --key .. --principal .. --key-version N --fencing-token .. --url .. [--credential-file ..] [--watermark ..] [--attempt-file ..] [--max-records 1..64] [--max-seconds 1..600] [--observed-at N]]");
                 println!("unknown arg: {h}");
                 std::process::exit(2);
             }
@@ -403,7 +428,19 @@ fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
     let signing_key = SigningKey::from_bytes(&seed);
     let credential = load_credential(Path::new(&credential_env))?;
 
-    let wm: Watermark = if watermark.exists() {
+    // One sender per stream, including manual runs. A busy lock is not a
+    // failure and must not overwrite the last real attempt record.
+    let _lock = match StreamLock::acquire(&watermark) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            ctx.attempt_file = None;
+            println!("{}", serde_json::json!({"ok": true, "action": "busy"}));
+            return Ok(());
+        }
+        Err(e) => return err(format!("lock: {e}")),
+    };
+
+    let mut wm: Watermark = if watermark.exists() {
         let text = fs::read_to_string(&watermark)
             .map_err(|e| ClientError::Msg(format!("watermark read: {e}")))?;
         let w: Watermark = serde_json::from_str(&text)
@@ -431,96 +468,161 @@ fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
     )
     .map_err(|e| ClientError::Msg(format!("db open: {e}")))?;
 
-    let Some((seq, payload, payload_digest, predecessor_digest, envelope_digest)) =
-        read_journal_entry(&conn, &device, &store, epoch, wm.next_sequence)?
-    else {
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(max_seconds);
+    let mut sent: u32 = 0;
+    loop {
+        // Strictly the next record, in order. A second record is only attempted
+        // while budget remains; the first is always attempted.
+        if sent > 0 && (sent >= max_records || started.elapsed() >= budget) {
+            break;
+        }
+        let Some((seq, payload, payload_digest, predecessor_digest, envelope_digest)) =
+            read_journal_entry(&conn, &device, &store, epoch, wm.next_sequence)?
+        else {
+            if sent == 0 {
+                let out = serde_json::json!({
+                    "ok": true, "action": "up_to_date", "next_sequence": wm.next_sequence
+                });
+                println!("{out}");
+                ctx.outcome = Some("up_to_date");
+            }
+            break;
+        };
+
+        ctx.sequence = Some(seq);
+        let entry = FactCreateTransportEntryV1 {
+            sequence: seq,
+            payload,
+            payload_digest,
+            predecessor_digest,
+            journal_envelope_digest: envelope_digest,
+        };
+
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let mut batch = SignedFactCreateBatchV1::new(
+            batch_id.clone(),
+            device.clone(),
+            store.clone(),
+            epoch,
+            seq,
+            vec![entry],
+            principal.clone(),
+            key_version,
+            observed_at.unwrap_or_else(now_unix),
+            fencing.clone(),
+        )
+        .map_err(|e| ClientError::Msg(format!("batch build: {e}")))?;
+        batch
+            .sign(&signing_key)
+            .map_err(|e| ClientError::Msg(format!("sign: {e}")))?;
+
+        let body =
+            serde_json::to_vec(&batch).map_err(|e| ClientError::Msg(format!("serialize: {e}")))?;
+
+        // Per-request deadline: never longer than the server's own 30s limit
+        // plus margin, and never past the invocation budget after the first.
+        let request_timeout = if sent == 0 {
+            Duration::from_secs(45)
+        } else {
+            budget
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(45))
+                .max(Duration::from_secs(1))
+        };
+        let ack: Ack = tokio::runtime::Runtime::new()
+            .map_err(|e| ClientError::Msg(format!("runtime: {e}")))?
+            .block_on(async {
+                let http = reqwest::Client::builder()
+                    .timeout(request_timeout)
+                    .build()
+                    .map_err(|e| ClientError::Msg(format!("http client: {e}")))?;
+                let resp = http
+                    .post(format!("{url}{WIRE}"))
+                    .bearer_auth(&credential)
+                    .header("content-type", "application/json")
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .map_err(|e| ClientError::Msg(format!("http: {e}")))?;
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| ClientError::Msg(format!("body: {e}")))?;
+                if status.is_success() {
+                    serde_json::from_str(&text)
+                        .map_err(|e| ClientError::Msg(format!("ack parse: {e} — {text}")))
+                } else {
+                    Err(ClientError::Msg(format!("HTTP {status}: {text}")))
+                }
+            })?;
+
+        validate_ack(&ack, &body, &batch_id, &device, &store, epoch, seq)?;
+        let next_sequence = ack.accepted_head + 1;
+        wm = Watermark {
+            next_sequence,
+            last_batch_id: Some(batch_id),
+            last_disposition: Some(ack.disposition.clone()),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            ..wm
+        };
+        write_watermark(&watermark, &wm)?;
+        ctx.outcome = Some("synced");
+        sent += 1;
         let out = serde_json::json!({
-            "ok": true, "action": "up_to_date", "next_sequence": wm.next_sequence
+            "ok": true,
+            "action": "synced",
+            "sequence": seq,
+            "accepted_head": ack.accepted_head,
+            "disposition": ack.disposition,
+            "next_sequence": next_sequence,
+            "store_id": store,
+            "stream_epoch": epoch,
         });
         println!("{out}");
-        ctx.outcome = Some("up_to_date");
-        return Ok(());
-    };
-
-    ctx.sequence = Some(seq);
-    let entry = FactCreateTransportEntryV1 {
-        sequence: seq,
-        payload,
-        payload_digest,
-        predecessor_digest,
-        journal_envelope_digest: envelope_digest,
-    };
-
-    let batch_id = uuid::Uuid::new_v4().to_string();
-    let mut batch = SignedFactCreateBatchV1::new(
-        batch_id.clone(),
-        device.clone(),
-        store.clone(),
-        epoch,
-        seq,
-        vec![entry],
-        principal.clone(),
-        key_version,
-        observed_at.unwrap_or_else(now_unix),
-        fencing.clone(),
-    )
-    .map_err(|e| ClientError::Msg(format!("batch build: {e}")))?;
-    batch
-        .sign(&signing_key)
-        .map_err(|e| ClientError::Msg(format!("sign: {e}")))?;
-
-    let body =
-        serde_json::to_vec(&batch).map_err(|e| ClientError::Msg(format!("serialize: {e}")))?;
-
-    // async HTTP via tokio
-    let ack: Ack = tokio::runtime::Runtime::new()
-        .map_err(|e| ClientError::Msg(format!("runtime: {e}")))?
-        .block_on(async {
-            let http = reqwest::Client::new();
-            let resp = http
-                .post(format!("{url}{WIRE}"))
-                .bearer_auth(&credential)
-                .header("content-type", "application/json")
-                .body(body.clone())
-                .send()
-                .await
-                .map_err(|e| ClientError::Msg(format!("http: {e}")))?;
-            let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| ClientError::Msg(format!("body: {e}")))?;
-            if status.is_success() {
-                serde_json::from_str(&text)
-                    .map_err(|e| ClientError::Msg(format!("ack parse: {e} — {text}")))
-            } else {
-                Err(ClientError::Msg(format!("HTTP {status}: {text}")))
-            }
-        })?;
-
-    validate_ack(&ack, &body, &batch_id, &device, &store, epoch, seq)?;
-    let next_sequence = ack.accepted_head + 1;
-    let wm2 = Watermark {
-        next_sequence,
-        last_batch_id: Some(batch_id),
-        last_disposition: Some(ack.disposition.clone()),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        ..wm
-    };
-    write_watermark(&watermark, &wm2)?;
-    ctx.outcome = Some("synced");
-    let out = serde_json::json!({
-        "ok": true,
-        "action": "synced",
-        "sequence": seq,
-        "accepted_head": ack.accepted_head,
-        "disposition": ack.disposition,
-        "next_sequence": next_sequence,
-        "store_id": store,
-        "stream_epoch": epoch,
-    });
-    println!("{out}");
+    }
     Ok(())
+}
+
+/// Exclusive, non-blocking advisory lock on `<watermark>.lock`, held for the
+/// life of the process. Same-host only: it is not a cross-host fence (the
+/// receiver's fork rejection remains that fence).
+struct StreamLock {
+    _file: fs::File,
+}
+
+impl StreamLock {
+    fn acquire(watermark: &Path) -> std::io::Result<Option<Self>> {
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        use std::os::unix::io::AsRawFd;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        let mut name = watermark
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(".lock");
+        let path = watermark.with_file_name(name);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        // SAFETY: `file` owns a valid descriptor for the duration of the call.
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
