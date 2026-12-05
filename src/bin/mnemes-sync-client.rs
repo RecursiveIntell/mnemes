@@ -229,7 +229,41 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// What the last invocation observed. Recorded for `mnemes-status` only; it
+/// never influences the exit code, the watermark, or what is sent.
+#[derive(Default)]
+struct AttemptCtx {
+    attempt_file: Option<PathBuf>,
+    sequence: Option<i64>,
+    outcome: Option<&'static str>,
+}
+
 fn main() -> Result<(), ClientError> {
+    let mut ctx = AttemptCtx::default();
+    let result = run(&mut ctx);
+    if let Some(path) = ctx.attempt_file.as_ref() {
+        let (outcome, class) = match (&result, ctx.outcome) {
+            (Ok(()), Some(outcome)) => (outcome.to_string(), None),
+            (Ok(()), None) => ("synced".to_string(), None),
+            (Err(e), _) => (
+                "failed".to_string(),
+                Some(mnemes::status::classify_sender_error(&e.to_string()).to_string()),
+            ),
+        };
+        let _ = mnemes::status::write_attempt(
+            path,
+            &mnemes::status::SenderAttempt {
+                at_unix: now_unix() as i64,
+                outcome,
+                class,
+                sequence: ctx.sequence,
+            },
+        );
+    }
+    result
+}
+
+fn run(ctx: &mut AttemptCtx) -> Result<(), ClientError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut db = None;
     let mut device = None;
@@ -244,6 +278,7 @@ fn main() -> Result<(), ClientError> {
     let mut watermark: Option<PathBuf> = None;
     let mut gen_key = None;
     let mut observed_at: Option<u64> = None;
+    let mut attempt_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -303,12 +338,16 @@ fn main() -> Result<(), ClientError> {
                 observed_at = need(i).parse().ok();
                 i += 2;
             }
+            "--attempt-file" => {
+                attempt_file = Some(PathBuf::from(need(i)));
+                i += 2;
+            }
             "--gen-key" => {
                 gen_key = Some(need(i));
                 i += 2;
             }
             h => {
-                println!("usage: mnemes-sync-client [--gen-key <path>] | [--db .. --home-device-id .. --store-id .. --stream-epoch N --key .. --principal .. --key-version N --fencing-token .. --url .. [--credential-file ..] [--watermark ..] [--observed-at N]]");
+                println!("usage: mnemes-sync-client [--gen-key <path>] | [--db .. --home-device-id .. --store-id .. --stream-epoch N --key .. --principal .. --key-version N --fencing-token .. --url .. [--credential-file ..] [--watermark ..] [--attempt-file ..] [--observed-at N]]");
                 println!("unknown arg: {h}");
                 std::process::exit(2);
             }
@@ -357,6 +396,9 @@ fn main() -> Result<(), ClientError> {
         ))
     });
 
+    ctx.attempt_file =
+        Some(attempt_file.unwrap_or_else(|| mnemes::status::attempt_path_for(&watermark)));
+
     let seed = load_seed(Path::new(&key))?;
     let signing_key = SigningKey::from_bytes(&seed);
     let credential = load_credential(Path::new(&credential_env))?;
@@ -396,9 +438,11 @@ fn main() -> Result<(), ClientError> {
             "ok": true, "action": "up_to_date", "next_sequence": wm.next_sequence
         });
         println!("{out}");
+        ctx.outcome = Some("up_to_date");
         return Ok(());
     };
 
+    ctx.sequence = Some(seq);
     let entry = FactCreateTransportEntryV1 {
         sequence: seq,
         payload,
@@ -464,6 +508,7 @@ fn main() -> Result<(), ClientError> {
         ..wm
     };
     write_watermark(&watermark, &wm2)?;
+    ctx.outcome = Some("synced");
     let out = serde_json::json!({
         "ok": true,
         "action": "synced",
