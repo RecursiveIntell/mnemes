@@ -651,7 +651,7 @@ impl Builder<'_> {
     }
 }
 
-fn find_digest<'a>(digests: &'a [DigestAt], sequence: i64) -> Option<&'a str> {
+fn find_digest(digests: &[DigestAt], sequence: i64) -> Option<&str> {
     digests
         .iter()
         .find(|d| d.sequence == sequence)
