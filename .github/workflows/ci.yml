@@ -33,6 +33,11 @@ jobs:
           repository: RecursiveIntell/Libraries
           ref: ${{ env.LIBRARIES_REF }}
           path: Libraries
+          # Libraries is becoming private: read-only PAT (Contents: read on
+          # Libraries only); falls back to the workflow token while it is public.
+          token: ${{ secrets.LIBRARIES_READ_TOKEN || github.token }}
+          # Do not leave the PAT in Libraries/.git/config (cargo builds that tree).
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
