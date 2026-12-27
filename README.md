@@ -64,7 +64,7 @@ Mnemes is the **product surface** of a three-crate stack:
 
 | Crate | Source version | Role |
 |-------|----------------|------|
-| [`semantic-memory`](https://github.com/RecursiveIntell/Libraries/blob/8f0e7b8d45d38eabc6302a190e8686abd109b1a2/semantic-memory/Cargo.toml) | v0.5.15 (pinned dependency) | Core library: SQLite store, HNSW vectors, FTS5 search, knowledge graph, trust ledger |
+| [`semantic-memory`](https://github.com/RecursiveIntell/Libraries/blob/f9cb8838cf87948158f7dc73b063001614a7edec/semantic-memory/Cargo.toml) | v0.5.15 (pinned dependency) | Core library: SQLite store, HNSW vectors, FTS5 search, knowledge graph, trust ledger |
 | [`semantic-memory-mcp`](https://github.com/RecursiveIntell/semantic-memory-mcp/blob/f20c9d6fde7f30f5f7fbfbd80f6148a7023aaac7/Cargo.toml) | v0.5.8 (related package) | MCP server: runtime-profiled tools for AI agents via stdio JSON-RPC |
 | **`mnemes`** (this crate) | v0.1.1 | Multi-device control plane: identity, routing, replication, pooled memory |
 
@@ -139,7 +139,7 @@ Current source requires `../Libraries/semantic-memory` (source version `0.5.15`)
 # Current source: side-by-side checkouts
 git clone https://github.com/RecursiveIntell/mnemes.git
 git clone https://github.com/RecursiveIntell/Libraries.git
-git -C Libraries checkout 8f0e7b8d45d38eabc6302a190e8686abd109b1a2
+git -C Libraries checkout f9cb8838cf87948158f7dc73b063001614a7edec
 cd mnemes
 cargo install --path . --locked
 ```
